@@ -7,6 +7,13 @@ exports.createAlarm = async (req, res) => {
 
     const { alertMinutes, toStation, alertStation } = await calculateTravelTime(fromStationId, toStationId);
 
+    // Cancel any previous pending or active alarms for this user so only one
+    // valid pending/active alarm exists at any time.
+    await Alarm.updateMany(
+      { user: req.user._id, status: { $in: ['pending', 'active'] } },
+      { status: 'cancelled' }
+    );
+
     const alarm = await Alarm.create({
       user: req.user._id,
       destinationStation: toStation.name,
@@ -47,7 +54,7 @@ exports.startAlarm = async (req, res) => {
 
 exports.getAlarms = async (req, res) => {
   try {
-    const alarms = await Alarm.find({ user: req.user._id });
+    const alarms = await Alarm.find({ user: req.user._id }).sort({ createdAt: -1 });
     res.json(alarms);
   } catch (err) {
     res.status(500).json({ error: err.message });

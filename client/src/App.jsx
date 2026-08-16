@@ -54,9 +54,9 @@ function AppShell() {
         });
         if (!res.ok) throw new Error('Failed to fetch alarms');
         const alarms = await res.json();
-        const relevant = alarms.find(
-          (a) => a.status === 'active' || a.status === 'pending'
-        );
+        const activeAlarm = alarms.find((a) => a.status === 'active');
+        const pendingAlarm = alarms.find((a) => a.status === 'pending');
+        const relevant = activeAlarm || pendingAlarm;
         if (relevant) setAlarm(relevant);
       } catch (err) {
         console.error('Alarm restore failed:', err);

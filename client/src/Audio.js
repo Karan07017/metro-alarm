@@ -1,9 +1,8 @@
 // Ek hi shared AudioContext rakhte hain poori app ke liye. Har baar naya
 // AudioContext() banane se browser ka autoplay policy usse "suspended"
-// state mein create karta hai jab tak fresh user gesture na ho — isse
-// background se wapas aane ke baad alarm silently fail ho jaata tha.
+// state mein create karta hai jab tak fresh user gesture na ho.
 //
-// Yahan hum ek hi instance banate hain aur har click/touch par usse resume
+// Yahan hum ek hi instance banate hain aur har click/touch/interaction par usse resume
 // karte hain, taaki jab bhi alarm khud-ba-khud (GPS ya timer callback se)
 // fire ho, context already unlocked mile.
 
@@ -16,14 +15,26 @@ function getAudioContext() {
   return audioCtx;
 }
 
-function unlock() {
+async function unlock() {
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') {
-    ctx.resume().catch((err) => console.log('Audio unlock failed:', err.message));
+    try {
+      await ctx.resume();
+      window.dispatchEvent(new CustomEvent('metro-alarm:audio-unlocked'));
+    } catch (err) {
+      console.log('Audio unlock failed:', err.message);
+    }
   }
 }
 
-document.addEventListener('click', unlock);
-document.addEventListener('touchstart', unlock);
+function isAudioUnlocked() {
+  return audioCtx != null && audioCtx.state === 'running';
+}
 
-export { getAudioContext };
+if (typeof window !== 'undefined') {
+  ['click', 'touchstart', 'touchend', 'pointerdown', 'keydown'].forEach((event) => {
+    document.addEventListener(event, unlock, { passive: true });
+  });
+}
+
+export { getAudioContext, unlock as ensureAudioUnlocked, isAudioUnlocked };
