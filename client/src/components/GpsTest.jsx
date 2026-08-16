@@ -119,6 +119,26 @@ function GpsTest({ alarm, token, onCancel }) {
     }
   }, [alarm, token]);
 
+  // Auto-dismiss banner and unlock audio on ANY touch/click anywhere on screen
+  useEffect(() => {
+    if (audioUnlocked) return;
+
+    const handleAnyInteraction = async () => {
+      await ensureAudioUnlocked();
+      setAudioUnlocked(true);
+    };
+
+    ['click', 'touchstart', 'pointerdown', 'keydown'].forEach((evt) => {
+      window.addEventListener(evt, handleAnyInteraction, { once: true, passive: true });
+    });
+
+    return () => {
+      ['click', 'touchstart', 'pointerdown', 'keydown'].forEach((evt) => {
+        window.removeEventListener(evt, handleAnyInteraction);
+      });
+    };
+  }, [audioUnlocked]);
+
   // Screen Wake Lock (while tab is in foreground)
   useEffect(() => {
     let released = false;
