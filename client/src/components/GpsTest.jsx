@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import {
   MapPin,
@@ -14,7 +14,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { API_BASE_URL } from '../config';
-import { getAudioContext, ensureAudioUnlocked, isAudioUnlocked } from '../Audio';
+import {
+  ensureAudioUnlocked,
+  isAudioUnlocked,
+  playAlarmSound,
+} from '../Audio';
 import Button from './ui/Button';
 import Card from './ui/Card';
 import Container from './ui/Container';
@@ -30,37 +34,6 @@ function getDistanceMeters(lat1, lon1, lat2, lon2) {
     Math.cos((lat2 * Math.PI) / 180) *
     Math.sin(dLon / 2) ** 2;
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-async function playAlarmSound() {
-  const ctx = getAudioContext();
-
-  if (ctx.state === 'suspended') {
-    try {
-      await ctx.resume();
-    } catch (err) {
-      console.error('Audio resume failed:', err.message);
-    }
-  }
-
-  const beep = () => {
-    try {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.frequency.value = 880;
-      gain.gain.value = 0.3;
-      osc.start();
-      osc.stop(ctx.currentTime + 0.3);
-    } catch (err) {
-      console.error('Beep failed:', err);
-    }
-  };
-  beep();
-  setTimeout(beep, 500);
-  setTimeout(beep, 1000);
-  if (navigator.vibrate) navigator.vibrate([300, 100, 300, 100, 300]);
 }
 
 function showAlarmNotification(stationName) {
@@ -95,6 +68,7 @@ function GpsTest({ alarm, token, onCancel }) {
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
   const initialDistanceRef = useRef(null);
+  const workerRef = useRef(null);
 
   // Restore transitionSync from localStorage if available across page reloads
   const [transitionSync, setTransitionSync] = useState(() => {
@@ -109,7 +83,43 @@ function GpsTest({ alarm, token, onCancel }) {
   const transitionSyncedRef = useRef(Boolean(transitionSync));
   const gpsWasActiveRef = useRef(false);
 
-  // Keep screen awake while alarm is active
+  const fireAlarm = useCallback(async () => {
+    setTriggered(true);
+    setStatus('🔔 ALARM! Destination aa gaya');
+    playAlarmSound();
+    showAlarmNotification(alarm.triggerStation || alarm.destinationStation);
+
+    if (watchIdRef.current != null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+    }
+    wakeLockRef.current?.release().catch(() => {});
+
+    if (workerRef.current) {
+      workerRef.current.postMessage({ action: 'STOP' });
+    }
+
+    try {
+      localStorage.removeItem(`metro-alarm:origin:${alarm._id}`);
+      localStorage.removeItem(`metro-alarm:transition:${alarm._id}`);
+    } catch (err) {
+      console.error('Failed to clear cached coords:', err);
+    }
+
+    try {
+      await fetch(`${API_BASE_URL}/api/alarms/${alarm._id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: 'triggered' }),
+      });
+    } catch (err) {
+      console.error('Status update failed:', err);
+    }
+  }, [alarm, token]);
+
+  // Screen Wake Lock (while tab is in foreground)
   useEffect(() => {
     let released = false;
 
@@ -119,14 +129,30 @@ function GpsTest({ alarm, token, onCancel }) {
           wakeLockRef.current = await navigator.wakeLock.request('screen');
         }
       } catch (err) {
-        console.log('Wake lock not available:', err.message);
+        console.log('Wake lock note:', err.message);
       }
     };
 
     requestWakeLock();
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !released) requestWakeLock();
+      if (document.visibilityState === 'visible' && !released) {
+        requestWakeLock();
+        // Immediately sync now on tab wake/resume
+        const currentNow = Date.now();
+        setNow(currentNow);
+
+        // Immediate check if target passed during background/suspension
+        const etaMs = transitionSync
+          ? transitionSync.end
+          : alarm.expectedArrivalTime
+          ? new Date(alarm.expectedArrivalTime).getTime()
+          : null;
+
+        if (fallbackMode && etaMs && currentNow >= etaMs && !triggered) {
+          fireAlarm();
+        }
+      }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
@@ -135,26 +161,62 @@ function GpsTest({ alarm, token, onCancel }) {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       wakeLockRef.current?.release().catch(() => {});
     };
-  }, []);
+  }, [fallbackMode, transitionSync, alarm.expectedArrivalTime, triggered, fireAlarm]);
 
-  // Track audio unlock state across user interactions
+  // Web Worker Background Timer (Best-effort background ticker with Date.now() source of truth)
   useEffect(() => {
-    const handleUnlock = () => setAudioUnlocked(true);
-    window.addEventListener('metro-alarm:audio-unlocked', handleUnlock);
-    window.addEventListener('click', handleUnlock);
-    window.addEventListener('touchstart', handleUnlock);
+    let worker = null;
+    try {
+      worker = new Worker(new URL('../workers/timerWorker.js', import.meta.url), {
+        type: 'module',
+      });
+      workerRef.current = worker;
+
+      worker.onmessage = (e) => {
+        const { type } = e.data || {};
+        // Always use real Date.now()
+        const currentNow = Date.now();
+        setNow(currentNow);
+
+        if (type === 'TRIGGER' && !triggered) {
+          fireAlarm();
+        }
+      };
+
+      const etaMs = transitionSync
+        ? transitionSync.end
+        : alarm.expectedArrivalTime
+        ? new Date(alarm.expectedArrivalTime).getTime()
+        : null;
+
+      worker.postMessage({ action: 'START', targetTimeMs: etaMs });
+    } catch (err) {
+      console.log('Worker initialization note, fallback to setInterval:', err);
+      const fallbackInterval = setInterval(() => setNow(Date.now()), 1000);
+      return () => clearInterval(fallbackInterval);
+    }
+
     return () => {
-      window.removeEventListener('metro-alarm:audio-unlocked', handleUnlock);
-      window.removeEventListener('click', handleUnlock);
-      window.removeEventListener('touchstart', handleUnlock);
+      if (worker) {
+        worker.postMessage({ action: 'STOP' });
+        worker.terminate();
+        workerRef.current = null;
+      }
     };
-  }, []);
+  }, [alarm.expectedArrivalTime, fireAlarm, transitionSync, triggered]);
 
-  // Real-time 1s ticker for countdown and animations
+  // Update target on worker whenever transitionSync changes
   useEffect(() => {
-    const tickId = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(tickId);
-  }, []);
+    if (workerRef.current && fallbackMode) {
+      const etaMs = transitionSync
+        ? transitionSync.end
+        : alarm.expectedArrivalTime
+        ? new Date(alarm.expectedArrivalTime).getTime()
+        : null;
+
+      workerRef.current.postMessage({ action: 'UPDATE_TARGET', targetTimeMs: etaMs });
+    }
+  }, [transitionSync, fallbackMode, alarm.expectedArrivalTime]);
 
   // Geolocation watcher
   useEffect(() => {
@@ -183,7 +245,7 @@ function GpsTest({ alarm, token, onCancel }) {
     }
   }, [fallbackMode, distance]);
 
-  // Handle mid-journey transition from GPS to Time Fallback
+  // Mid-journey transition from GPS to Time Fallback
   useEffect(() => {
     if (
       transitionSyncedRef.current ||
@@ -266,8 +328,7 @@ function GpsTest({ alarm, token, onCancel }) {
       setStatus(`GPS mode — ${Math.round(d)}m from ${targetName}`);
       if (d <= alarm.triggerDistance) fireAlarm();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [position, fallbackMode, alarm, triggered]);
+  }, [position, fallbackMode, alarm, triggered, fireAlarm]);
 
   // Time-fallback Mode Trigger Logic
   useEffect(() => {
@@ -284,37 +345,15 @@ function GpsTest({ alarm, token, onCancel }) {
     const eta = new Date(etaMs);
     setStatus(`Time-fallback mode — ETA ${eta.toLocaleTimeString()}`);
     if (now >= etaMs) fireAlarm();
-  }, [now, fallbackMode, alarm, triggered, transitionSync]);
-
-  const fireAlarm = async () => {
-    setTriggered(true);
-    setStatus('🔔 ALARM! Destination aa gaya');
-    playAlarmSound();
-    showAlarmNotification(alarm.triggerStation || alarm.destinationStation);
-    navigator.geolocation.clearWatch(watchIdRef.current);
-    wakeLockRef.current?.release().catch(() => {});
-    try {
-      localStorage.removeItem(`metro-alarm:origin:${alarm._id}`);
-      localStorage.removeItem(`metro-alarm:transition:${alarm._id}`);
-    } catch (err) {
-      console.error('Failed to clear cached coords:', err);
-    }
-    try {
-      await fetch(`${API_BASE_URL}/api/alarms/${alarm._id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ status: 'triggered' }),
-      });
-    } catch (err) {
-      console.error('Status update failed:', err);
-    }
-  };
+  }, [now, fallbackMode, alarm, triggered, transitionSync, fireAlarm]);
 
   const handleCancel = async () => {
-    navigator.geolocation.clearWatch(watchIdRef.current);
+    if (watchIdRef.current != null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+    }
+    if (workerRef.current) {
+      workerRef.current.postMessage({ action: 'STOP' });
+    }
     try {
       localStorage.removeItem(`metro-alarm:origin:${alarm._id}`);
       localStorage.removeItem(`metro-alarm:transition:${alarm._id}`);
@@ -420,7 +459,10 @@ function GpsTest({ alarm, token, onCancel }) {
 
         {!audioUnlocked && (
           <div
-            onClick={ensureAudioUnlocked}
+            onClick={async () => {
+              await ensureAudioUnlocked();
+              setAudioUnlocked(true);
+            }}
             className="mb-4 p-3 bg-time-from/10 border border-time-from/30 rounded-xl flex items-center justify-between cursor-pointer hover:bg-time-from/15 transition-colors"
           >
             <span className="flex items-center gap-2 text-xs text-time-from font-medium">
